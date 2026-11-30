@@ -7,19 +7,19 @@ public class KubernetesScaleRequest extends KubernetesServiceRequest {
     /**
      * Desired replica count
      */
-    private int replicas;
+    private Integer replicas;
 
     /**
      * Get replica count
      */
-    public int getReplicas() {
+    public Integer getReplicas() {
         return replicas;
     }
 
     /**
      * Set replica count
      */
-    public void setReplicas(int replicas) {
+    public void setReplicas(Integer replicas) {
         this.replicas = replicas;
     }
 }

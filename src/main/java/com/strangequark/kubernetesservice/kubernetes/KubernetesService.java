@@ -11,9 +11,11 @@ import io.fabric8.kubernetes.api.model.Secret;
 import io.fabric8.kubernetes.api.model.SecretBuilder;
 import io.fabric8.kubernetes.api.model.apps.Deployment;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.NestedExceptionUtils;
 import org.springframework.core.env.Environment;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
@@ -22,6 +24,10 @@ import org.springframework.web.multipart.MultipartFile;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -30,6 +36,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Stream;
 
 /**
@@ -74,7 +82,7 @@ public class KubernetesService {
             if(!isServiceSupported(serviceName))
                 return ResponseEntity.status(400).body("Unsupported service: " + serviceName);
 
-            if(image.isBlank())
+            if(image == null || image.isBlank())
                 return ResponseEntity.status(400).body("Service image is required");
 
             if(environmentFile != null && !environmentFile.isEmpty())
@@ -87,6 +95,21 @@ public class KubernetesService {
 
             LOGGER.info("{} deployment started", serviceName);
             return ResponseEntity.accepted().body(serviceName + " deployment started");
+        } catch(KubernetesClientException ex) {
+            LOGGER.error("Failed to deploy {}: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            int status = ex.getCode();
+            if(status < 400 || status > 599) {
+                Throwable cause = NestedExceptionUtils.getMostSpecificCause(ex);
+                status = 500;
+
+                if(cause instanceof SocketException || cause instanceof SocketTimeoutException
+                        || cause instanceof UnknownHostException || cause instanceof HttpTimeoutException
+                        || cause instanceof TimeoutException)
+                    status = 503;
+            }
+
+            return ResponseEntity.status(status).body("Failed to deploy " + serviceName);
         } catch(Exception ex) {
             LOGGER.error("Failed to deploy {}: {}", serviceName, ex.getMessage());
             LOGGER.debug("Stack trace: ", ex);
@@ -99,8 +122,7 @@ public class KubernetesService {
      * @return {@link ResponseEntity}
      */
     public ResponseEntity<?> scaleService(String requestCicdToken, KubernetesScaleRequest request) {
-        String serviceName = request.getServiceName();
-        int replicas = request.getReplicas();
+        String serviceName = request == null ? null : request.getServiceName();
         LOGGER.info("Attempting to scale {}", serviceName);
 
         try {
@@ -110,17 +132,40 @@ public class KubernetesService {
             if(!isServiceSupported(serviceName))
                 return ResponseEntity.status(400).body("Unsupported service: " + serviceName);
 
-            if(isScalingDisabled(serviceName))
-                return ResponseEntity.status(400).body("Service does not support scaling");
+            Integer replicas = request.getReplicas();
+            if(replicas == null)
+                return ResponseEntity.status(400).body("Replica count is required");
 
             if(replicas < 0)
                 return ResponseEntity.status(400).body("Replica count cannot be negative");
+
+            if(isScalingDisabled(serviceName))
+                return ResponseEntity.status(400).body("Service does not support scaling");
 
             Deployment deployment = getDeployment(serviceName);
             deployment.getSpec().setReplicas(replicas);
             kubernetesClient.apps().deployments().inNamespace(namespace).resource(deployment).update();
 
             return ResponseEntity.accepted().body(serviceName + " scaling to " + replicas + " replicas started");
+        } catch(NoSuchElementException ex) {
+            LOGGER.error("Failed to scale {}: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            return ResponseEntity.status(404).body(ex.getMessage());
+        } catch(KubernetesClientException ex) {
+            LOGGER.error("Failed to scale {}: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            int status = ex.getCode();
+            if(status < 400 || status > 599) {
+                Throwable cause = NestedExceptionUtils.getMostSpecificCause(ex);
+                status = 500;
+
+                if(cause instanceof SocketException || cause instanceof SocketTimeoutException
+                        || cause instanceof UnknownHostException || cause instanceof HttpTimeoutException
+                        || cause instanceof TimeoutException)
+                    status = 503;
+            }
+
+            return ResponseEntity.status(status).body("Failed to scale " + serviceName);
         } catch(Exception ex) {
             LOGGER.error("Failed to scale {}: {}", serviceName, ex.getMessage());
             LOGGER.debug("Stack trace: ", ex);
@@ -133,7 +178,7 @@ public class KubernetesService {
      * @return {@link ResponseEntity}
      */
     public ResponseEntity<?> restartService(String requestCicdToken, KubernetesServiceRequest request) {
-        String serviceName = request.getServiceName();
+        String serviceName = request == null ? null : request.getServiceName();
         LOGGER.info("Attempting to restart {}", serviceName);
 
         try {
@@ -143,10 +188,30 @@ public class KubernetesService {
             if(!isServiceSupported(serviceName))
                 return ResponseEntity.status(400).body("Unsupported service: " + serviceName);
 
+            getDeployment(serviceName);
             kubernetesClient.apps().deployments().inNamespace(namespace).withName(getDeploymentName(serviceName))
                     .rolling().restart();
 
             return ResponseEntity.accepted().body(serviceName + " restart started");
+        } catch(NoSuchElementException ex) {
+            LOGGER.error("Failed to restart {}: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            return ResponseEntity.status(404).body(ex.getMessage());
+        } catch(KubernetesClientException ex) {
+            LOGGER.error("Failed to restart {}: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            int status = ex.getCode();
+            if(status < 400 || status > 599) {
+                Throwable cause = NestedExceptionUtils.getMostSpecificCause(ex);
+                status = 500;
+
+                if(cause instanceof SocketException || cause instanceof SocketTimeoutException
+                        || cause instanceof UnknownHostException || cause instanceof HttpTimeoutException
+                        || cause instanceof TimeoutException)
+                    status = 503;
+            }
+
+            return ResponseEntity.status(status).body("Failed to restart " + serviceName);
         } catch(Exception ex) {
             LOGGER.error("Failed to restart {}: {}", serviceName, ex.getMessage());
             LOGGER.debug("Stack trace: ", ex);
@@ -175,6 +240,21 @@ public class KubernetesService {
                 serviceStatuses.add(getDeploymentStatus(supportedService));
 
             return ResponseEntity.ok(serviceStatuses);
+        } catch(KubernetesClientException ex) {
+            LOGGER.error("Failed to get service status: {}", ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            int status = ex.getCode();
+            if(status < 400 || status > 599) {
+                Throwable cause = NestedExceptionUtils.getMostSpecificCause(ex);
+                status = 500;
+
+                if(cause instanceof SocketException || cause instanceof SocketTimeoutException
+                        || cause instanceof UnknownHostException || cause instanceof HttpTimeoutException
+                        || cause instanceof TimeoutException)
+                    status = 503;
+            }
+
+            return ResponseEntity.status(status).body("Failed to get service status");
         } catch(Exception ex) {
             LOGGER.error("Failed to get service status: {}", ex.getMessage());
             LOGGER.debug("Stack trace: ", ex);
@@ -204,7 +284,7 @@ public class KubernetesService {
      * @return {@link ResponseEntity}
      */
     public ResponseEntity<?> undeployService(String requestCicdToken, KubernetesServiceRequest request) {
-        String serviceName = request.getServiceName();
+        String serviceName = request == null ? null : request.getServiceName();
         LOGGER.info("Attempting to undeploy {}", serviceName);
 
         try {
@@ -222,6 +302,21 @@ public class KubernetesService {
             kubernetesClient.services().inNamespace(namespace).withName(deploymentName).delete();
 
             return ResponseEntity.accepted().body(serviceName + " undeployment started");
+        } catch(KubernetesClientException ex) {
+            LOGGER.error("Failed to undeploy {}: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            int status = ex.getCode();
+            if(status < 400 || status > 599) {
+                Throwable cause = NestedExceptionUtils.getMostSpecificCause(ex);
+                status = 500;
+
+                if(cause instanceof SocketException || cause instanceof SocketTimeoutException
+                        || cause instanceof UnknownHostException || cause instanceof HttpTimeoutException
+                        || cause instanceof TimeoutException)
+                    status = 503;
+            }
+
+            return ResponseEntity.status(status).body("Failed to undeploy " + serviceName);
         } catch(Exception ex) {
             LOGGER.error("Failed to undeploy {}: {}", serviceName, ex.getMessage());
             LOGGER.debug("Stack trace: ", ex);
@@ -234,7 +329,7 @@ public class KubernetesService {
      * @return {@link ResponseEntity}
      */
     public ResponseEntity<?> rollbackService(String requestCicdToken, KubernetesServiceRequest request) {
-        String serviceName = request.getServiceName();
+        String serviceName = request == null ? null : request.getServiceName();
         LOGGER.info("Attempting to roll back {}", serviceName);
 
         try {
@@ -244,10 +339,30 @@ public class KubernetesService {
             if(!isServiceSupported(serviceName))
                 return ResponseEntity.status(400).body("Unsupported service: " + serviceName);
 
+            getDeployment(serviceName);
             kubernetesClient.apps().deployments().inNamespace(namespace).withName(getDeploymentName(serviceName))
                     .rolling().undo();
 
             return ResponseEntity.accepted().body(serviceName + " rollback started");
+        } catch(NoSuchElementException ex) {
+            LOGGER.error("Failed to roll back {}: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            return ResponseEntity.status(404).body(ex.getMessage());
+        } catch(KubernetesClientException ex) {
+            LOGGER.error("Failed to roll back {}: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            int status = ex.getCode();
+            if(status < 400 || status > 599) {
+                Throwable cause = NestedExceptionUtils.getMostSpecificCause(ex);
+                status = 500;
+
+                if(cause instanceof SocketException || cause instanceof SocketTimeoutException
+                        || cause instanceof UnknownHostException || cause instanceof HttpTimeoutException
+                        || cause instanceof TimeoutException)
+                    status = 503;
+            }
+
+            return ResponseEntity.status(status).body("Failed to roll back " + serviceName);
         } catch(Exception ex) {
             LOGGER.error("Failed to roll back {}: {}", serviceName, ex.getMessage());
             LOGGER.debug("Stack trace: ", ex);
@@ -260,10 +375,7 @@ public class KubernetesService {
      * @return {@link ResponseEntity}
      */
     public ResponseEntity<?> configureAutoscaling(String requestCicdToken, KubernetesAutoscalingRequest request) {
-        String serviceName = request.getServiceName();
-        int minimumReplicas = request.getMinimumReplicas();
-        int maximumReplicas = request.getMaximumReplicas();
-        int targetCpuUtilization = request.getTargetCpuUtilization();
+        String serviceName = request == null ? null : request.getServiceName();
         LOGGER.info("Attempting to configure {} autoscaling", serviceName);
 
         try {
@@ -273,14 +385,18 @@ public class KubernetesService {
             if(!isServiceSupported(serviceName))
                 return ResponseEntity.status(400).body("Unsupported service: " + serviceName);
 
-            if(isScalingDisabled(serviceName))
-                return ResponseEntity.status(400).body("Service does not support scaling");
+            int minimumReplicas = request.getMinimumReplicas();
+            int maximumReplicas = request.getMaximumReplicas();
+            int targetCpuUtilization = request.getTargetCpuUtilization();
 
             if(minimumReplicas < 1 || maximumReplicas < minimumReplicas)
                 return ResponseEntity.status(400).body("Invalid replica range");
 
             if(targetCpuUtilization < 1 || targetCpuUtilization > 100)
                 return ResponseEntity.status(400).body("CPU utilization must be between 1 and 100");
+
+            if(isScalingDisabled(serviceName))
+                return ResponseEntity.status(400).body("Service does not support scaling");
 
             String autoscalingManifest = """
                     apiVersion: autoscaling/v2
@@ -309,6 +425,25 @@ public class KubernetesService {
                     .serverSideApply();
 
             return ResponseEntity.ok(serviceName + " autoscaling configured successfully");
+        } catch(NoSuchElementException ex) {
+            LOGGER.error("Failed to configure {} autoscaling: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            return ResponseEntity.status(404).body(ex.getMessage());
+        } catch(KubernetesClientException ex) {
+            LOGGER.error("Failed to configure {} autoscaling: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            int status = ex.getCode();
+            if(status < 400 || status > 599) {
+                Throwable cause = NestedExceptionUtils.getMostSpecificCause(ex);
+                status = 500;
+
+                if(cause instanceof SocketException || cause instanceof SocketTimeoutException
+                        || cause instanceof UnknownHostException || cause instanceof HttpTimeoutException
+                        || cause instanceof TimeoutException)
+                    status = 503;
+            }
+
+            return ResponseEntity.status(status).body("Failed to configure " + serviceName + " autoscaling");
         } catch(Exception ex) {
             LOGGER.error("Failed to configure {} autoscaling: {}", serviceName, ex.getMessage());
             LOGGER.debug("Stack trace: ", ex);
@@ -321,8 +456,7 @@ public class KubernetesService {
      * @return {@link ResponseEntity}
      */
     public ResponseEntity<?> configureExposure(String requestCicdToken, KubernetesExposureRequest request) {
-        String serviceName = request.getServiceName();
-        String exposureMode = request.getMode();
+        String serviceName = request == null ? null : request.getServiceName();
         LOGGER.info("Attempting to configure {} exposure", serviceName);
 
         try {
@@ -332,6 +466,7 @@ public class KubernetesService {
             if(!isServiceSupported(serviceName))
                 return ResponseEntity.status(400).body("Unsupported service: " + serviceName);
 
+            String exposureMode = request.getMode();
             if(exposureMode == null || (!exposureMode.equals("disabled") && !exposureMode.equals("local")
                     && !exposureMode.equals("public")))
                 return ResponseEntity.status(400).body("Invalid exposure mode");
@@ -341,11 +476,26 @@ public class KubernetesService {
                 return ResponseEntity.status(400).body("Public exposure requires host and TLS secret name");
 
             if(kubernetesClient.services().inNamespace(namespace).withName(getDeploymentName(serviceName)).get() == null)
-                return ResponseEntity.status(400).body("Service is not deployed");
+                return ResponseEntity.status(404).body("Service is not deployed");
 
             saveExposureConfiguration(request);
             configureServiceExposure(serviceName);
             return ResponseEntity.ok(serviceName + " exposure updated to " + exposureMode);
+        } catch(KubernetesClientException ex) {
+            LOGGER.error("Failed to configure {} exposure: {}", serviceName, ex.getMessage());
+            LOGGER.debug("Stack trace: ", ex);
+            int status = ex.getCode();
+            if(status < 400 || status > 599) {
+                Throwable cause = NestedExceptionUtils.getMostSpecificCause(ex);
+                status = 500;
+
+                if(cause instanceof SocketException || cause instanceof SocketTimeoutException
+                        || cause instanceof UnknownHostException || cause instanceof HttpTimeoutException
+                        || cause instanceof TimeoutException)
+                    status = 503;
+            }
+
+            return ResponseEntity.status(status).body("Failed to configure " + serviceName + " exposure");
         } catch(Exception ex) {
             LOGGER.error("Failed to configure {} exposure: {}", serviceName, ex.getMessage());
             LOGGER.debug("Stack trace: ", ex);
@@ -358,6 +508,12 @@ public class KubernetesService {
      * @return boolean
      */
     private boolean validateCicdToken(String requestCicdToken) {
+        if(cicdToken == null || cicdToken.isBlank())
+            throw new IllegalStateException("Kubernetes CI/CD token is not configured");
+
+        if(requestCicdToken == null)
+            return false;
+
         return MessageDigest.isEqual(
                 cicdToken.getBytes(StandardCharsets.UTF_8),
                 requestCicdToken.getBytes(StandardCharsets.UTF_8)
@@ -387,7 +543,7 @@ public class KubernetesService {
                 .get();
 
         if(deployment == null)
-            throw new RuntimeException("Service is not deployed");
+            throw new NoSuchElementException("Service is not deployed");
 
         return deployment;
     }
@@ -617,6 +773,8 @@ public class KubernetesService {
                     .fieldManager("kubernetes-service")
                     .forceConflicts()
                     .serverSideApply();
+        } catch(KubernetesClientException ex) {
+            throw ex;
         } catch(Exception ex) {
             throw new RuntimeException("Failed to apply Kubernetes manifest", ex);
         }
@@ -661,6 +819,8 @@ public class KubernetesService {
                 kubernetesClient.load(new ByteArrayInputStream(manifest.getBytes(StandardCharsets.UTF_8)))
                         .inNamespace(namespace)
                         .serverSideApply();
+            } catch(KubernetesClientException ex) {
+                throw ex;
             } catch(Exception ex) {
                 throw new RuntimeException("Failed to apply Kubernetes manifest", ex);
             }
@@ -740,7 +900,7 @@ public class KubernetesService {
      * Check if a service has Kubernetes manifests
      */
     private boolean isServiceSupported(String serviceName) {
-        return serviceName.matches("[a-z]+service") && Files.isDirectory(getManifestDirectory(serviceName));
+        return serviceName != null && serviceName.matches("[a-z]+service") && Files.isDirectory(getManifestDirectory(serviceName));
     }
 
     /**
