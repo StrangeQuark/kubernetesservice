@@ -37,7 +37,17 @@ spec:
             - secretRef:
                 name: gatewayservice-env
           env:
+            - name: SERVER_PORT
+              value: "8080"
             - name: SERVER_SSL_ENABLED
+              value: "false"
+            - name: SERVER_SSL_BUNDLE
+              value: ""
+            - name: SPRING_SSL_BUNDLE_PEM_GATEWAY_KEYSTORE_CERTIFICATE
+              value: ""
+            - name: SPRING_SSL_BUNDLE_PEM_GATEWAY_KEYSTORE_PRIVATEKEY
+              value: ""
+            - name: SPRING_SSL_BUNDLE_PEM_GATEWAY_RELOADONUPDATE
               value: "false"
           resources:
             limits:
